@@ -1,0 +1,7 @@
+{
+    "KPlugin": {
+        "Description": "Shows OneDrive on-demand, full-sync, and SharePoint link status overlay icons in Dolphin",
+        "Icon": "onedrive-cloud-blue",
+        "Name": "OneDrive Sync Status Overlay"
+    }
+}

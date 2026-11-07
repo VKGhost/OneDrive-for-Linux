@@ -1,0 +1,33 @@
+{
+  "source_package": "OneDriveSetup.exe",
+  "source_version": "26.189.0928.0009",
+  "icons": {
+    "onedrive-status-online-only.svg": "assets/icons/onedrive-status-online-only.svg",
+    "onedrive-status-hydrated.svg": "assets/icons/onedrive-status-hydrated.svg",
+    "onedrive-status-pinned.svg": "assets/icons/onedrive-status-pinned.svg",
+    "onedrive-status-synced.svg": "assets/icons/onedrive-status-synced.svg",
+    "onedrive-status-syncing.svg": "assets/icons/onedrive-status-syncing.svg",
+    "onedrive-status-paused.svg": "assets/icons/onedrive-status-paused.svg",
+    "onedrive-status-error.svg": "assets/icons/onedrive-status-error.svg",
+    "onedrive-status-warning.svg": "assets/icons/onedrive-status-warning.svg",
+    "onedrive-status-offline.svg": "assets/icons/onedrive-status-offline.svg",
+    "onedrive-sharepoint-shortcut.svg": "assets/icons/onedrive-sharepoint-shortcut.svg",
+    "onedrive-cloud-blue.svg": "assets/icons/onedrive-cloud-blue.svg",
+    "org.onedrive.LinuxClient.svg": "assets/icons/org.onedrive.LinuxClient.svg",
+    "org.onedrive.LinuxClient-256.png": "assets/icons/org.onedrive.LinuxClient-256.png",
+    "org.onedrive.LinuxClient-48.png": "assets/icons/org.onedrive.LinuxClient-48.png",
+    "org.onedrive.LinuxClient-32.png": "assets/icons/org.onedrive.LinuxClient-32.png",
+    "org.onedrive.LinuxClient-24.png": "assets/icons/org.onedrive.LinuxClient-24.png",
+    "org.onedrive.LinuxClient-16.png": "assets/icons/org.onedrive.LinuxClient-16.png"
+  },
+  "nucleus_auth_provider": {
+    "name": "com.microsoft.onedrive.nucleus.auth.provider",
+    "description": "Native authentication provider for Microsoft Nucleus protocol.",
+    "path": "Microsoft.SharePoint.NativeMessagingClient.exe",
+    "type": "stdio",
+    "allowed_origins": [
+      "chrome-extension://ndjpnladcallmjemlbaebfadecfhkepb/",
+      "chrome-extension://gggmmkjegpiggikcnhidnjjhmicpibll/"
+    ]
+  }
+}

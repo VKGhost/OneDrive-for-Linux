@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.onedrive.LinuxClient</id>
+  <name>OneDrive for Linux</name>
+  <summary>On-demand OneDrive and SharePoint sync client with KDE Dolphin integration</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Native Linux OneDrive client featuring FUSE3 on-demand file hydration, full folder synchronization
+      ("Always Keep on This Device"), embedded cross-site SharePoint shortcut and link mounting,
+      Personal and Business account sign-in with single-per-organization Entra ID App provisioning
+      (OneDrive-Linux-Flatpak-Sync), and a KDE Frameworks 6 Dolphin overlay and context-menu plugin.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.onedrive.LinuxClient.desktop</launchable>
+  <releases>
+    <release version="26.189.0928" date="2026-11-06"/>
+  </releases>
+</component>

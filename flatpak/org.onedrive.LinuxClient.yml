@@ -1,0 +1,53 @@
+app-id: org.onedrive.LinuxClient
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: onedrive-linux
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=session-bus
+  - --device=all
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.kde.KDirNotify
+  - --own-name=org.onedrive.LinuxClient
+
+modules:
+  - name: onedrive-fuse-bridge
+    buildsystem: simple
+    build-commands:
+      - gcc -shared -fPIC -O2 $(pkg-config --cflags fuse3) src/fuse_helper/onedrive_fuse_bridge.c -o src/onedrive_linux/libonedrive_fuse.so $(pkg-config --libs fuse3)
+    sources:
+      - type: dir
+        path: ..
+
+  - name: onedrive-dolphin-plugins
+    buildsystem: cmake-ninja
+    subdir: src/dolphin_plugin
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+    sources:
+      - type: dir
+        path: ..
+
+  - name: onedrive-linux-app
+    buildsystem: simple
+    build-commands:
+      - install -d /app/lib/python3/site-packages
+      - cp -r src/onedrive_linux /app/lib/python3/site-packages/
+      - install -d /app/share/onedrive-linux/assets/icons
+      - cp -r assets/icons/* /app/share/onedrive-linux/assets/icons/
+      - install -Dm755 scripts/onedrive-linux-launcher.sh /app/bin/onedrive-linux
+      - install -Dm644 flatpak/org.onedrive.LinuxClient.desktop /app/share/applications/org.onedrive.LinuxClient.desktop
+      - install -Dm644 flatpak/org.onedrive.LinuxClient.metainfo.xml /app/share/metainfo/org.onedrive.LinuxClient.metainfo.xml
+      - install -Dm644 flatpak/org.onedrive.LinuxClient.service /app/share/dbus-1/services/org.onedrive.LinuxClient.service
+      - install -Dm644 assets/icons/org.onedrive.LinuxClient.svg /app/share/icons/hicolor/scalable/apps/org.onedrive.LinuxClient.svg
+      - install -Dm644 assets/icons/org.onedrive.LinuxClient-256.png /app/share/icons/hicolor/256x256/apps/org.onedrive.LinuxClient.png
+    sources:
+      - type: dir
+        path: ..

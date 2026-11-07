@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Service
+MimeType=inode/directory;all/allfiles;
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Submenu=OneDrive Sync
+Icon=onedrive-cloud-blue
+Actions=OneDrivePin;OneDriveDehydrate;OneDriveRefresh;OneDriveStatus;
+
+[Desktop Action OneDrivePin]
+Name=Always Keep on This Device (Full Sync)
+Icon=onedrive-status-pinned
+Exec=dbus-send --session --type=method_call --dest=org.onedrive.LinuxClient /org/onedrive/LinuxClient org.onedrive.LinuxClient.PinPath string:"%f"
+
+[Desktop Action OneDriveDehydrate]
+Name=Free Up Space (Online-Only On-Demand)
+Icon=onedrive-status-online-only
+Exec=dbus-send --session --type=method_call --dest=org.onedrive.LinuxClient /org/onedrive/LinuxClient org.onedrive.LinuxClient.DehydratePath string:"%f"
+
+[Desktop Action OneDriveRefresh]
+Name=Sync / Refresh Now
+Icon=onedrive-status-syncing
+Exec=dbus-send --session --type=method_call --dest=org.onedrive.LinuxClient /org/onedrive/LinuxClient org.onedrive.LinuxClient.RefreshPath string:"%f"
+
+[Desktop Action OneDriveStatus]
+Name=Open OneDrive Manager
+Icon=onedrive-cloud-blue
+Exec=flatpak run org.onedrive.LinuxClient

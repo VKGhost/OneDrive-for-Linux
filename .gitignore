@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+src/dolphin_plugin/build/
+OneDriveSetup.exe
+error_png/
+.env
+config.json
+*.sqlite
+*.sqlite-journal

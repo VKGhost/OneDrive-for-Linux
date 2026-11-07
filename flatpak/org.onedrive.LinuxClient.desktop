@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive for Linux
+GenericName=Cloud Storage Sync Client
+Comment=On-Demand OneDrive & SharePoint Sync Client with Dolphin Integration
+Exec=onedrive-linux
+Icon=org.onedrive.LinuxClient
+Terminal=false
+Categories=Network;FileTransfer;Utility;KDE;Qt;
+StartupNotify=true
+X-Flatpak=org.onedrive.LinuxClient

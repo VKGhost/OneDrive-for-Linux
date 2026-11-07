@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Description": "OneDrive context menu actions in Dolphin (Full Sync, Free Up Space, SharePoint links)",
+        "Icon": "onedrive-cloud-blue",
+        "Name": "OneDrive Sync Actions",
+        "ServiceTypes": [
+            "KFileItemAction/Plugin"
+        ],
+        "MimeType": "inode/directory;application/octet-stream;all/allfiles;"
+    },
+    "X-KDE-Show-In-Submenu": false
+}
