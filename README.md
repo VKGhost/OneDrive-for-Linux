@@ -3,6 +3,21 @@ Vibe Coded OneDrive Client for Linux using Google Antigravity
 
 Native Linux OneDrive & SharePoint client built from the official `OneDriveSetup.exe` (v26.189.0928.0009) icon and asset bundle, packaged as a **Flatpak** (`org.onedrive.LinuxClient`) with **FUSE3 on-demand sync**, **full folder pinning**, **per-account isolated virtual filesystems**, **cross-site SharePoint links**, **Personal & Business sign-in with single-per-org Entra ID App provisioning**, and **KDE Frameworks 6 Dolphin plugins**.
 
+## Maintenance & Forking Notice
+
+- **Maintenance Status**: Active development and ongoing security updates will **not** be maintained on this application unless the author encounters personal issues while using the application.
+- **Forking & Porting**: Other developers are welcome and encouraged to fork this project, build upon it, maintain their own versions, or port it to other Linux distributions, desktop environments, or platforms.
+
+## Requirements
+
+To run the package, the following dependencies are required:
+- `python3`
+- `python-pip` (`pip`)
+- `PySide6` — **must be installed in the user directory** for the user running the program:
+  ```bash
+  pip install --user PySide6
+  ```
+
 ## Key Features
 
 1. **Extracted Official Assets (`scripts/extract_exe_assets.py`)**:
