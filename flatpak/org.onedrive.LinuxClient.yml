@@ -40,6 +40,8 @@ modules:
     build-commands:
       - install -d /app/lib/python3/site-packages
       - cp -r src/onedrive_linux /app/lib/python3/site-packages/
+      - find /app/lib/python3/site-packages -type d -name "__pycache__" -exec rm -rf {} +
+      - find /app/lib/python3/site-packages -type f -name "*.py[co]" -delete
       - install -d /app/share/onedrive-linux/assets/icons
       - cp -r assets/icons/* /app/share/onedrive-linux/assets/icons/
       - install -Dm755 scripts/onedrive-linux-launcher.sh /app/bin/onedrive-linux

@@ -64,6 +64,9 @@ for pkg in requests urllib3 idna certifi charset_normalizer; do
         find "$FILES_DIR/lib/python3/site-packages/$pkg" -name "*.so" -delete
     fi
 done
+# Strip all __pycache__ / .pyc bytecode so no local build paths (/home/<user>/...) are bundled into the Flatpak
+find "$FILES_DIR/lib/python3/site-packages" -type d -name "__pycache__" -exec rm -rf {} +
+find "$FILES_DIR/lib/python3/site-packages" -type f -name "*.py[co]" -delete
 cp -f "$ROOT_DIR/src/dolphin_plugin/build/kf6/overlayicon/onedriveoverlayplugin.so" "$FILES_DIR/lib/qt6/plugins/kf6/overlayicon/"
 cp -f "$ROOT_DIR/src/dolphin_plugin/build/kf6/kfileitemaction/onedriveitemactionplugin.so" "$FILES_DIR/lib/qt6/plugins/kf6/kfileitemaction/"
 cp -r "$ROOT_DIR/assets/icons/"* "$FILES_DIR/share/onedrive-linux/assets/icons/"

@@ -101,8 +101,8 @@ class SharePointLinkConfig:
 
 @dataclass
 class CustomSyncDirConfig:
-    remote_rel_path: str = "/"  # e.g. '/', '/Accounting SharePoint', '/Projects SharePoint', '/Designing'
-    local_dir_path: str = ""    # e.g. '/home/user/Documents/Accounting'
+    remote_rel_path: str = "/"  # e.g. '/', '/SharedDocs', '/TeamProjects'
+    local_dir_path: str = ""    # e.g. '/home/user/Documents/TeamProjects'
     name: str = ""
     id: str = ""
     account_id: str = ""

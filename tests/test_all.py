@@ -68,6 +68,9 @@ class MockGraphSession:
     def __init__(self):
         self.created_entra_apps: List[Dict[str, Any]] = []
         self.uploaded_files: Dict[str, bytes] = {}
+        self.patched_items: List[Tuple[str, Dict[str, Any]]] = []
+        self.deleted_items: List[str] = []
+        self.fail_next_put = False
         self.file_contents: Dict[Tuple[str, str], bytes] = {
             ("drive-main-1", "file-readme"): b"Hello from On-Demand OneDrive File!\n",
             ("drive-main-1", "file-budget"): b"Q4 Financial Budget Data 2026\n",
@@ -294,13 +297,43 @@ class MockGraphSession:
         return FakeResponse(404, {"error": f"Unhandled POST {url}"})
 
     def patch(self, url: str, headers: Optional[Dict[str, str]] = None, json: Optional[Dict[str, Any]] = None, timeout: int = 20):
+        payload = json or {}
+        if "/items/" in url:
+            item_id = url.split("/items/")[-1].split("/")[0]
+            self.patched_items.append((item_id, payload))
+            new_name = payload.get("name", item_id)
+            return FakeResponse(
+                200,
+                {
+                    "id": item_id,
+                    "name": new_name,
+                    "lastModifiedDateTime": "2026-11-06T10:10:00Z",
+                    "webUrl": f"https://contoso-my.sharepoint.com/personal/alex/Documents/{new_name}",
+                    "eTag": f"etag-renamed-{new_name}",
+                },
+            )
+        return FakeResponse(204, {})
+
+    def delete(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 20):
+        if "/items/" in url:
+            item_id = url.split("/items/")[-1].split("/")[0]
+            self.deleted_items.append(item_id)
         return FakeResponse(204, {})
 
     def put(self, url: str, headers: Optional[Dict[str, str]] = None, data: Any = None, timeout: int = 60):
+        if self.fail_next_put:
+            self.fail_next_put = False
+            return FakeResponse(423, {"error": {"code": "resourceLocked", "message": "File locked"}})
         body = data.read() if hasattr(data, "read") else (data or b"")
-        filename = url.split(":/")[-2]
-        item_id = f"uploaded-{filename}"
-        self.uploaded_files[filename] = body
+        if ":/content" in url:
+            filename = url.split(":/")[-2]
+            item_id = f"uploaded-{filename}"
+            self.uploaded_files[filename] = body
+        else:
+            # Direct in-place update: /drives/{drive_id}/items/{item_id}/content
+            item_id = url.split("/items/")[-1].split("/")[0]
+            filename = item_id
+            self.uploaded_files[item_id] = body
         self.file_contents[("drive-main-1", item_id)] = body
         return FakeResponse(
             200,
@@ -310,7 +343,7 @@ class MockGraphSession:
                 "size": len(body),
                 "lastModifiedDateTime": "2026-11-06T10:05:00Z",
                 "webUrl": f"https://contoso-my.sharepoint.com/personal/alex/Documents/{filename}",
-                "eTag": f"etag-{filename}",
+                "eTag": f"etag-{filename}-{len(body)}",
                 "parentReference": {"driveId": "drive-main-1"},
             },
         )
@@ -747,6 +780,149 @@ class OneDriveLinuxTestSuite(unittest.TestCase):
         unmounted = unmount_all_onedrive_fuse(self.config)
         self.assertIn(str(spaced_mount), unmounted)
         self.assertFalse(is_onedrive_mounted(spaced_mount))
+
+    def test_08_on_demand_rename_atomic_autosave_and_editor_workflows(self):
+        import ctypes
+        import errno as errno_mod
+        from onedrive_linux.sync_engine import is_transient_editor_file
+
+        self.auth.complete_sign_in_and_save(
+            account_type="business",
+            client_id="99999999-aaaa-bbbb-cccc-dddddddddddd",
+            tenant_id="11111111-2222-3333-4444-555555555555",
+            tenant_domain="contoso.com",
+            tokens={"access_token": "valid-access-token", "refresh_token": "valid-refresh-token", "expires_in": 3600},
+        )
+        self.engine.sync_folder_metadata("/", recursive=True)
+
+        # 1. Verify transient lock/temp file detection
+        for tmp_name in (".~lock.Report.docx#", "~$Report.docx", ".goutputstream-ABCDEF", "lu1234.tmp", ".notes.swp"):
+            self.assertTrue(is_transient_editor_file(tmp_name), f"Expected transient: {tmp_name}")
+        for real_name in ("Readme.txt", "Report.docx", "Budget2026.csv"):
+            self.assertFalse(is_transient_editor_file(real_name), f"Expected real file: {real_name}")
+
+        fuse_fs = OneDriveFuseFS(sync_engine=self.engine, mountpoint=self.mount_dir)
+
+        # 2. Hydrate /Readme.txt, then simulate LibreOffice/OnlyOffice lock + atomic-rename autosave!
+        blob = self.engine.ensure_hydrated("/Readme.txt")
+        self.assertTrue(blob.exists())
+
+        # Create lock file via FUSE callback -> stays local-only (never uploaded to Graph)
+        buf = ctypes.create_string_buffer(4096)
+        self.assertEqual(fuse_fs._on_hydrate(b"/.~lock.Readme.txt#", 1, buf, 4096), 0)
+        lock_local = Path(buf.value.decode("utf-8"))
+        lock_local.write_bytes(b"alex,host,07.12.2026,file:///tmp")
+        self.assertEqual(fuse_fs._on_flush(b"/.~lock.Readme.txt#", buf.value), 0)
+        self.assertNotIn(".~lock.Readme.txt#", self.mock_session.uploaded_files)
+
+        # Create temp file via FUSE callback -> write updated content -> flush -> stays local-only
+        tmp_buf = ctypes.create_string_buffer(4096)
+        self.assertEqual(fuse_fs._on_hydrate(b"/lu9876.tmp", 1, tmp_buf, 4096), 0)
+        tmp_local = Path(tmp_buf.value.decode("utf-8"))
+        autosave_v1 = b"Autosaved v1 content from LibreOffice!\n"
+        tmp_local.write_bytes(autosave_v1)
+
+        # Verify _cb_getattr reports live written size even BEFORE flush!
+        is_dir = ctypes.c_int(0)
+        sz = ctypes.c_int64(0)
+        mt = ctypes.c_double(0.0)
+        self.assertEqual(
+            fuse_fs._cb_getattr(b"/lu9876.tmp", ctypes.byref(is_dir), ctypes.byref(sz), ctypes.byref(mt)),
+            0,
+        )
+        self.assertEqual(sz.value, len(autosave_v1))
+
+        self.assertEqual(fuse_fs._on_flush(b"/lu9876.tmp", tmp_buf.value), 0)
+        self.assertNotIn("lu9876.tmp", self.mock_session.uploaded_files)
+
+        # Atomic save: rename /lu9876.tmp -> /Readme.txt (preserves original Graph item_id 'file-readme'!)
+        self.assertEqual(fuse_fs._on_rename(b"/lu9876.tmp", b"/Readme.txt", 0), 0)
+        self.assertIsNone(self.engine.get_node("/lu9876.tmp"))
+        readme_after = self.engine.get_node("/Readme.txt")
+        self.assertIsNotNone(readme_after)
+        self.assertEqual(readme_after.item_id, "file-readme")
+        self.assertEqual(self.mock_session.uploaded_files.get("file-readme"), autosave_v1)
+        self.assertEqual(Path(readme_after.local_blob_path).read_bytes(), autosave_v1)
+
+        # Unlink lock file -> deleted locally with ZERO Graph DELETE calls
+        self.assertEqual(fuse_fs._on_unlink(b"/.~lock.Readme.txt#"), 0)
+        self.assertEqual(self.mock_session.deleted_items, [])
+
+        # 3. Verify ensure_hydrated NEVER clobbers in-progress local edits when size changes!
+        edited_local = Path(readme_after.local_blob_path)
+        edited_local.write_bytes(b"Shorter!")
+        rehydrated = self.engine.ensure_hydrated("/Readme.txt")
+        self.assertEqual(rehydrated.read_bytes(), b"Shorter!")
+
+        # 4. Verify deferred retry on transient Graph 423 lock error (no -EIO returned to editor!)
+        self.mock_session.fail_next_put = True
+        self.assertEqual(
+            fuse_fs._on_flush(b"/Readme.txt", str(edited_local).encode("utf-8")),
+            0,
+        )
+        dirty_node = self.engine.get_node("/Readme.txt")
+        self.assertEqual(dirty_node.sync_status, "dirty")
+        self.assertEqual(Path(dirty_node.local_blob_path).read_bytes(), b"Shorter!")
+
+        # 5. Direct rename of hydrated file + RENAME_NOREPLACE + folder rename with descendants + rmdir ENOTEMPTY
+        self.assertEqual(fuse_fs._on_rename(b"/Readme.txt", b"/Readme_Renamed.txt", 0), 0)
+        self.assertIsNone(self.engine.get_node("/Readme.txt"))
+        renamed_node = self.engine.get_node("/Readme_Renamed.txt")
+        self.assertIsNotNone(renamed_node)
+        self.assertEqual(renamed_node.item_id, "file-readme")
+        self.assertTrue(any(iid == "file-readme" and p.get("name") == "Readme_Renamed.txt" for iid, p in self.mock_session.patched_items))
+        self.assertEqual(Path(renamed_node.local_blob_path).read_bytes(), b"Shorter!")
+
+        # Move file into /Projects folder
+        self.assertEqual(fuse_fs._on_rename(b"/Readme_Renamed.txt", b"/Projects/Readme_Moved.txt", 0), 0)
+        moved_node = self.engine.get_node("/Projects/Readme_Moved.txt")
+        self.assertIsNotNone(moved_node)
+        self.assertEqual(moved_node.parent_path, "/Projects")
+
+        # RENAME_NOREPLACE onto existing file must fail with -EEXIST
+        self.assertEqual(
+            fuse_fs._on_rename(b"/Projects/Readme_Moved.txt", b"/Projects/Budget2026.csv", 1),
+            -errno_mod.EEXIST,
+        )
+
+        # rmdir on non-empty /Projects must return -ENOTEMPTY (never wipe folder!)
+        self.assertEqual(fuse_fs._on_rmdir(b"/Projects"), -errno_mod.ENOTEMPTY)
+
+        # Rename folder /Projects -> /WorkProjects updates all descendant paths!
+        self.assertEqual(fuse_fs._on_rename(b"/Projects", b"/WorkProjects", 0), 0)
+        self.assertIsNone(self.engine.get_node("/Projects"))
+        self.assertIsNotNone(self.engine.get_node("/WorkProjects"))
+        self.assertIsNotNone(self.engine.get_node("/WorkProjects/Budget2026.csv"))
+        self.assertIsNotNone(self.engine.get_node("/WorkProjects/Readme_Moved.txt"))
+
+        # utimens updates mtime cleanly
+        target_mtime = 1700000000.0
+        self.assertEqual(fuse_fs._on_utimens(b"/WorkProjects/Readme_Moved.txt", target_mtime), 0)
+        self.assertAlmostEqual(self.engine.get_node("/WorkProjects/Readme_Moved.txt").mtime, target_mtime, delta=1.0)
+
+        # 6. If live FUSE3 is available on this host, test real kernel rename, O_TRUNC, chmod, utime, statvfs & fsync!
+        fuse_fs.start_in_background()
+        if os.path.ismount(self.mount_dir):
+            try:
+                st_vfs = os.statvfs(self.mount_dir)
+                self.assertGreater(st_vfs.f_bavail, 0)
+                f_path = self.mount_dir / "WorkProjects" / "Readme_Moved.txt"
+                os.chmod(f_path, 0o644)
+                os.utime(f_path, (1700000100.0, 1700000100.0))
+                # O_TRUNC overwrite with shorter bytes
+                with open(f_path, "wb") as fp:
+                    fp.write(b"OK")
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                self.assertEqual(f_path.read_bytes(), b"OK")
+                # Kernel rename via os.rename
+                f_new = self.mount_dir / "WorkProjects" / "Readme_Final.txt"
+                os.rename(f_path, f_new)
+                self.assertTrue(f_new.exists())
+                self.assertFalse(f_path.exists())
+                self.assertEqual(f_new.read_bytes(), b"OK")
+            finally:
+                fuse_fs.unmount()
 
 
 if __name__ == "__main__":

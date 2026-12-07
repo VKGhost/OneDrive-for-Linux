@@ -379,12 +379,12 @@ class OneDriveMainWindow(QMainWindow):
 
         self.custom_remote_combo = QComboBox()
         self.custom_remote_combo.setEditable(True)
-        self.custom_remote_combo.setPlaceholderText("/ or /Accounting SharePoint or /Projects SharePoint")
+        self.custom_remote_combo.setPlaceholderText("/ or /SharedDocs or /TeamProjects")
         form.addRow("Remote OneDrive / SharePoint Path:", self.custom_remote_combo)
 
         local_row = QHBoxLayout()
         self.custom_local_edit = QLineEdit()
-        self.custom_local_edit.setPlaceholderText("/home/user/Documents/Accounting")
+        self.custom_local_edit.setPlaceholderText("/home/user/Documents/TeamProjects")
         local_row.addWidget(self.custom_local_edit, 1)
         btn_browse_local = QPushButton("Browse Local Folder...")
         btn_browse_local.clicked.connect(self._browse_custom_local_dir)

@@ -159,15 +159,28 @@ class GraphClient:
         filename: str,
         local_path: Path,
         account: Optional[AccountConfig] = None,
+        existing_item_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Uploads a file to OneDrive or a linked SharePoint drive (simple PUT <= 4MB, session > 4MB)."""
         size = local_path.stat().st_size
-        safe_name = urllib.parse.quote(filename)
+        safe_name = urllib.parse.quote(filename, safe="")
         base = f"{GRAPH_BASE_URL}/drives/{drive_id}" if drive_id else f"{GRAPH_BASE_URL}/me/drive"
+        use_item_id = bool(
+            existing_item_id
+            and not existing_item_id.startswith(("staging-", "local-"))
+            and existing_item_id != "root"
+        )
 
         if size <= 4 * 1024 * 1024:
             headers = self._get_headers(account=account, drive_id=drive_id)
             headers["Content-Type"] = "application/octet-stream"
+            if use_item_id:
+                url = f"{base}/items/{existing_item_id}/content"
+                with open(local_path, "rb") as f:
+                    resp = self.session.put(url, headers=headers, data=f, timeout=60)
+                if resp.status_code != 404:
+                    resp.raise_for_status()
+                    return resp.json()
             url = f"{base}/items/{parent_id}:/{safe_name}:/content"
             with open(local_path, "rb") as f:
                 resp = self.session.put(url, headers=headers, data=f, timeout=60)
@@ -177,13 +190,25 @@ class GraphClient:
         # Resumable upload session for files > 4 MB
         headers = self._get_headers(account=account, drive_id=drive_id)
         headers["Content-Type"] = "application/json"
-        session_url = f"{base}/items/{parent_id}:/{safe_name}:/createUploadSession"
-        sess_resp = self.session.post(
-            session_url,
-            headers=headers,
-            json={"item": {"@microsoft.graph.conflictBehavior": "replace", "name": filename}},
-            timeout=20,
-        )
+        sess_resp = None
+        if use_item_id:
+            session_url = f"{base}/items/{existing_item_id}/createUploadSession"
+            sess_resp = self.session.post(
+                session_url,
+                headers=headers,
+                json={"item": {"@microsoft.graph.conflictBehavior": "replace", "name": filename}},
+                timeout=20,
+            )
+            if sess_resp.status_code == 404:
+                sess_resp = None
+        if sess_resp is None:
+            session_url = f"{base}/items/{parent_id}:/{safe_name}:/createUploadSession"
+            sess_resp = self.session.post(
+                session_url,
+                headers=headers,
+                json={"item": {"@microsoft.graph.conflictBehavior": "replace", "name": filename}},
+                timeout=20,
+            )
         sess_resp.raise_for_status()
         upload_url = sess_resp.json()["uploadUrl"]
 
@@ -204,6 +229,30 @@ class GraphClient:
                     last_body = put_resp.json()
                 offset += len(data)
         return last_body
+
+    def rename_or_move_item(
+        self,
+        drive_id: Optional[str],
+        item_id: str,
+        new_name: str,
+        new_parent_id: Optional[str] = None,
+        account: Optional[AccountConfig] = None,
+    ) -> Dict[str, Any]:
+        """Renames and/or moves an existing file or folder via Microsoft Graph PATCH /items/{id}."""
+        headers = self._get_headers(account=account, drive_id=drive_id)
+        headers["Content-Type"] = "application/json"
+        base = f"{GRAPH_BASE_URL}/drives/{drive_id}" if drive_id else f"{GRAPH_BASE_URL}/me/drive"
+        payload: Dict[str, Any] = {"name": new_name}
+        if new_parent_id:
+            payload["parentReference"] = {"id": new_parent_id}
+        resp = self.session.patch(
+            f"{base}/items/{item_id}",
+            headers=headers,
+            json=payload,
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
 
     def create_folder(
         self,

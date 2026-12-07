@@ -8,15 +8,17 @@ delta synchronization, and embedded SharePoint cross-site folders.
 from __future__ import annotations
 
 import calendar
+import errno
 import os
 import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import AccountConfig, ConfigManager, CustomSyncDirConfig, SharePointLinkConfig
 from .graph_client import GraphClient
@@ -25,6 +27,31 @@ from .sharepoint_links import (
     extract_remote_item_shortcut,
     parse_internet_shortcut_url,
 )
+
+
+def is_transient_editor_file(name: str) -> bool:
+    """
+    Returns True for editor lock files, swap files, and atomic-save temporary files
+    (LibreOffice .~lock.*# / *.tmp, MS Office ~$*, GIO .goutputstream-*, Vim .*.swp, etc.)
+    that must remain local-only so SharePoint/OneDrive never rejects them with HTTP 400
+    and atomic rename-over-target saves work smoothly.
+    """
+    if not name:
+        return False
+    lower = name.lower()
+    if lower.startswith((".~lock.", "~$", ".goutputstream-", ".#", ".~")):
+        return True
+    if name.startswith("#") and name.endswith("#") and len(name) > 2:
+        return True
+    if lower.endswith((".tmp", ".temp", ".part", ".crdownload", ".swp", ".swo", ".swn", ".kate-swp", "~")):
+        return True
+    if lower in (".ds_store", "thumbs.db", "desktop.ini"):
+        return True
+    return False
+
+
+def is_local_only_item_id(item_id: str) -> bool:
+    return not item_id or item_id.startswith(("local-temp-", "staging-"))
 
 
 def parse_iso_timestamp(ts: Optional[str]) -> float:
@@ -74,6 +101,9 @@ class SyncEngine:
         self._lock = threading.RLock()
         self._status_callbacks: List[Callable[[str, str], None]] = []
         self._custom_fuse_mounts: Dict[str, Any] = {}
+        self._pending_uploads: Dict[Tuple[str, str], Path] = {}
+        self._retry_stop = threading.Event()
+        self._retry_thread: Optional[threading.Thread] = None
         if status_callback:
             self._status_callbacks.append(status_callback)
 
@@ -85,6 +115,7 @@ class SyncEngine:
         self._init_db()
 
     def close(self) -> None:
+        self._retry_stop.set()
         with self._lock:
             from .fuse_fs import unmount_all_onedrive_fuse
 
@@ -101,6 +132,58 @@ class SyncEngine:
             if getattr(self, "_conn", None) is not None:
                 self._conn.close()
                 self._conn = None
+
+    @staticmethod
+    def _is_local_only_node(node: VFSNode) -> bool:
+        return node.sync_status == "local-temp" or is_local_only_item_id(node.item_id)
+
+    @staticmethod
+    def _atomic_copy_file(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.resolve() == dst.resolve():
+            return
+        tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.copytmp")
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    def _schedule_deferred_upload(self, acct_id: str, rel_path: str, blob_path: Path) -> None:
+        norm = ConfigManager._norm_rel(rel_path)
+        with self._lock:
+            self._pending_uploads[(acct_id, norm)] = blob_path
+            if self._retry_thread is None or not self._retry_thread.is_alive():
+                self._retry_thread = threading.Thread(target=self._retry_upload_loop, daemon=True)
+                self._retry_thread.start()
+
+    def _retry_upload_loop(self) -> None:
+        while not self._retry_stop.wait(5.0):
+            with self._lock:
+                items = list(self._pending_uploads.items())
+            if not items:
+                break
+            for (acct_id, norm), blob_path in items:
+                if self._retry_stop.is_set():
+                    return
+                if not blob_path.exists():
+                    with self._lock:
+                        self._pending_uploads.pop((acct_id, norm), None)
+                    continue
+                try:
+                    self.create_or_update_local_file(
+                        norm,
+                        blob_path,
+                        account_id=acct_id,
+                        allow_deferred_retry=False,
+                    )
+                except Exception:
+                    pass
 
     def add_status_listener(self, cb: Callable[[str, str], None]) -> None:
         with self._lock:
@@ -499,6 +582,14 @@ class SyncEngine:
             size = 4096 if is_folder else int(item.get("size", 0))
             existing = self.get_node(child_rel, account_id=acct_id)
 
+            # Never overwrite locally modified / pending-upload files with stale remote metadata
+            if existing and not is_folder and (
+                existing.sync_status == "dirty"
+                or (acct_id, child_rel) in self._pending_uploads
+            ):
+                discovered_nodes.append(existing)
+                continue
+
             is_pinned = self.config.is_path_pinned(child_rel)
             local_blob = existing.local_blob_path if existing else ""
             if local_blob and Path(local_blob).exists() and (not existing or existing.etag == etag):
@@ -589,8 +680,25 @@ class SyncEngine:
 
         if node.local_blob_path:
             existing_path = Path(node.local_blob_path)
-            if existing_path.exists() and existing_path.stat().st_size == node.size:
-                return existing_path
+            if existing_path.exists():
+                if (
+                    node.sync_status in ("hydrated", "pinned", "syncing", "local-temp", "dirty")
+                    or self._is_local_only_node(node)
+                    or existing_path.stat().st_size == node.size
+                ):
+                    return existing_path
+
+        if self._is_local_only_node(node):
+            staging_dir = self.config.cache_dir / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            local_path = Path(node.local_blob_path) if node.local_blob_path else (
+                staging_dir / f"{uuid.uuid4().hex[:10]}_{node.name}"
+            )
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            if not local_path.exists():
+                local_path.write_bytes(b"")
+            self.set_sync_status(norm, "local-temp", local_blob_path=str(local_path), account_id=acct_id)
+            return local_path
 
         dest = self._blob_path_for(node.drive_id, node.item_id, node.name)
         self.set_sync_status(norm, "syncing", account_id=acct_id)
@@ -681,10 +789,13 @@ class SyncEngine:
         rel_path: str,
         content_path: Path,
         account_id: Optional[str] = None,
+        allow_deferred_retry: bool = False,
     ) -> VFSNode:
         """
         Writes a newly created or modified file from FUSE to Microsoft Graph
         (OneDrive or linked SharePoint site) and updates the local metadata index.
+        Transient editor lock/swap/temp files remain local-only so SharePoint/OneDrive
+        never rejects them and atomic rename saves work seamlessly.
         """
         norm = ConfigManager._norm_rel(rel_path)
         acct = self._resolve_account(account_id)
@@ -695,34 +806,120 @@ class SyncEngine:
         if not parent_node:
             raise FileNotFoundError(f"Parent folder not found: {parent_rel}")
 
-        self.set_sync_status(norm, "syncing", account_id=acct_id)
-        uploaded = self.graph.upload_file(
-            drive_id=parent_node.drive_id if parent_node.drive_id != "default" else None,
-            parent_id=parent_node.item_id,
-            filename=filename,
-            local_path=content_path,
-            account=acct,
+        existing = self.get_node(norm, account_id=acct_id)
+        st = content_path.stat()
+
+        # Keep transient editor lock/temp files purely local (no Graph upload)
+        if is_transient_editor_file(filename) and (existing is None or self._is_local_only_node(existing)):
+            local_item_id = existing.item_id if existing else f"local-temp-{uuid.uuid4().hex}"
+            node = VFSNode(
+                rel_path=norm,
+                parent_path=parent_rel,
+                name=filename,
+                is_folder=False,
+                size=st.st_size,
+                mtime=st.st_mtime,
+                drive_id=parent_node.drive_id,
+                item_id=local_item_id,
+                site_id=parent_node.site_id,
+                is_sharepoint_link=parent_node.is_sharepoint_link,
+                web_url="",
+                sync_status="local-temp",
+                local_blob_path=str(content_path),
+                etag="",
+                account_id=acct_id,
+            )
+            self.upsert_node(node, account_id=acct_id)
+            return node
+
+        existing_item_id = (
+            existing.item_id
+            if (existing and not existing.is_folder and not self._is_local_only_node(existing))
+            else None
         )
-        item_id = uploaded.get("id") or f"local-{int(time.time())}"
-        drive_id = uploaded.get("parentReference", {}).get("driveId") or parent_node.drive_id
-        dest_blob = self._blob_path_for(drive_id, item_id, filename)
-        dest_blob.parent.mkdir(parents=True, exist_ok=True)
-        if content_path.resolve() != dest_blob.resolve():
-            shutil.copy2(content_path, dest_blob)
+        target_drive = (
+            existing.drive_id
+            if (existing and existing.drive_id and existing.drive_id != "default")
+            else (parent_node.drive_id if parent_node.drive_id != "default" else None)
+        )
+
+        self.set_sync_status(norm, "syncing", account_id=acct_id)
+        try:
+            uploaded = self.graph.upload_file(
+                drive_id=target_drive,
+                parent_id=parent_node.item_id,
+                filename=filename,
+                local_path=content_path,
+                account=acct,
+                existing_item_id=existing_item_id,
+            )
+        except Exception:
+            if not allow_deferred_retry:
+                self.set_sync_status(norm, "error", account_id=acct_id)
+                raise
+            # Preserve local changes on disk and retry upload in background so Autosave never fails with EIO
+            fallback_item_id = existing_item_id or (existing.item_id if existing else f"staging-{uuid.uuid4().hex}")
+            fallback_drive = target_drive or parent_node.drive_id or "default"
+            dest_blob = (
+                Path(existing.local_blob_path)
+                if (existing and existing.local_blob_path and Path(existing.local_blob_path).parent.exists())
+                else self._blob_path_for(fallback_drive, fallback_item_id, filename)
+            )
+            self._atomic_copy_file(content_path, dest_blob)
+            dirty_node = VFSNode(
+                rel_path=norm,
+                parent_path=parent_rel,
+                name=filename,
+                is_folder=False,
+                size=dest_blob.stat().st_size,
+                mtime=st.st_mtime,
+                drive_id=fallback_drive,
+                item_id=fallback_item_id,
+                site_id=existing.site_id if existing else parent_node.site_id,
+                is_sharepoint_link=existing.is_sharepoint_link if existing else parent_node.is_sharepoint_link,
+                web_url=existing.web_url if existing else "",
+                sync_status="dirty",
+                local_blob_path=str(dest_blob),
+                etag=existing.etag if existing else "",
+                account_id=acct_id,
+            )
+            self.upsert_node(dirty_node, account_id=acct_id)
+            self._schedule_deferred_upload(acct_id, norm, dest_blob)
+            return dirty_node
+
+        with self._lock:
+            self._pending_uploads.pop((acct_id, norm), None)
+
+        item_id = uploaded.get("id") or existing_item_id or f"local-{int(time.time())}"
+        drive_id = uploaded.get("parentReference", {}).get("driveId") or (target_drive or parent_node.drive_id)
+
+        # Keep existing blob path if already inside blobs_dir and being written directly (keeps open fds consistent)
+        if (
+            existing
+            and existing.local_blob_path
+            and Path(existing.local_blob_path).exists()
+            and content_path.resolve() == Path(existing.local_blob_path).resolve()
+            and str(self.blobs_dir.resolve()) in str(Path(existing.local_blob_path).resolve())
+        ):
+            dest_blob = Path(existing.local_blob_path)
+        else:
+            dest_blob = self._blob_path_for(drive_id, item_id, filename)
+            self._atomic_copy_file(content_path, dest_blob)
 
         is_pinned = self.config.is_path_pinned(norm)
+        remote_mtime = parse_iso_timestamp(uploaded.get("lastModifiedDateTime"))
         node = VFSNode(
             rel_path=norm,
             parent_path=parent_rel,
             name=filename,
             is_folder=False,
             size=dest_blob.stat().st_size,
-            mtime=parse_iso_timestamp(uploaded.get("lastModifiedDateTime")),
+            mtime=max(st.st_mtime, remote_mtime),
             drive_id=drive_id,
             item_id=item_id,
             site_id=parent_node.site_id,
             is_sharepoint_link=parent_node.is_sharepoint_link,
-            web_url=uploaded.get("webUrl", ""),
+            web_url=uploaded.get("webUrl") or (existing.web_url if existing else ""),
             sync_status="pinned" if is_pinned else "hydrated",
             local_blob_path=str(dest_blob),
             etag=uploaded.get("eTag", ""),
@@ -767,24 +964,320 @@ class SyncEngine:
         self.upsert_node(node, account_id=acct_id)
         return node
 
-    def delete_path(self, rel_path: str, account_id: Optional[str] = None) -> None:
+    def update_node_times(self, rel_path: str, mtime: float, account_id: Optional[str] = None) -> None:
+        """Updates mtime in SQLite metadata and on any hydrated local blob (used by FUSE utimens)."""
+        norm = ConfigManager._norm_rel(rel_path)
+        acct_id = self._resolve_account_id(account_id)
+        node = self.get_node(norm, account_id=acct_id)
+        if not node:
+            raise FileNotFoundError(f"OneDrive path not found: {norm}")
+        if node.local_blob_path and Path(node.local_blob_path).exists():
+            try:
+                os.utime(node.local_blob_path, (mtime, mtime))
+            except OSError:
+                pass
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE vfs_nodes SET mtime = ? WHERE account_id = ? AND rel_path = ?",
+                (float(mtime), acct_id, norm),
+            )
+            conn.commit()
+
+    def rename_path(
+        self,
+        old_rel_path: str,
+        new_rel_path: str,
+        flags: int = 0,
+        account_id: Optional[str] = None,
+    ) -> VFSNode:
+        """
+        POSIX-compliant rename / move / atomic-save replace for On-Demand FUSE mounts.
+        Handles:
+        - Direct file & folder renaming and moving via Microsoft Graph PATCH /items/{id}
+        - Atomic editor save / autosave (rename of local temp/staging file over an existing target,
+          updating the target in-place via its existing Graph item_id to preserve version history)
+        - RENAME_NOREPLACE (1) and rejects RENAME_EXCHANGE (2) with EINVAL
+        - Cross-drive moves (file hydrate+upload+delete, folder EXDEV)
+        """
+        RENAME_NOREPLACE = 1
+        RENAME_EXCHANGE = 2
+
+        if flags & RENAME_EXCHANGE:
+            raise OSError(errno.EINVAL, "RENAME_EXCHANGE not supported")
+
+        old_norm = ConfigManager._norm_rel(old_rel_path)
+        new_norm = ConfigManager._norm_rel(new_rel_path)
+        acct = self._resolve_account(account_id)
+        acct_id = acct.account_id if acct else self._resolve_account_id(account_id)
+
+        src = self.get_node(old_norm, account_id=acct_id)
+        if not src:
+            raise FileNotFoundError(f"Source path not found: {old_norm}")
+        if old_norm == new_norm:
+            return src
+        if src.is_folder and new_norm.startswith(old_norm.rstrip("/") + "/"):
+            raise OSError(errno.EINVAL, f"Cannot move folder into itself: {old_norm} -> {new_norm}")
+
+        dst = self.get_node(new_norm, account_id=acct_id)
+        if (flags & RENAME_NOREPLACE) and dst is not None:
+            raise FileExistsError(f"Destination already exists: {new_norm}")
+
+        new_parent_rel = ConfigManager._norm_rel(str(Path(new_norm).parent))
+        new_name = Path(new_norm).name
+        new_parent = self.get_node(new_parent_rel, account_id=acct_id)
+        if not new_parent:
+            raise FileNotFoundError(f"Destination parent not found: {new_parent_rel}")
+        if not new_parent.is_folder:
+            raise NotADirectoryError(f"Destination parent is not a directory: {new_parent_rel}")
+
+        if dst is not None:
+            if src.is_folder and not dst.is_folder:
+                raise NotADirectoryError(f"Cannot overwrite non-directory with directory: {new_norm}")
+            if not src.is_folder and dst.is_folder:
+                raise IsADirectoryError(f"Cannot overwrite directory with file: {new_norm}")
+            if src.is_folder and dst.is_folder and self.list_children(new_norm, account_id=acct_id):
+                raise OSError(errno.ENOTEMPTY, f"Destination directory not empty: {new_norm}")
+
+        src_local_only = self._is_local_only_node(src)
+        dst_local_only = self._is_local_only_node(dst) if dst is not None else False
+
+        # CASE 1: Atomic save / replace onto an existing file (e.g., LibreOffice, Qt QSaveFile, GIO)
+        if not src.is_folder and dst is not None and not dst.is_folder:
+            if src_local_only and (dst_local_only or is_transient_editor_file(new_name)):
+                # Local temp replacing local temp
+                old_dst_blob = dst.local_blob_path
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        "DELETE FROM vfs_nodes WHERE account_id = ? AND rel_path = ?",
+                        (acct_id, old_norm),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE vfs_nodes
+                        SET parent_path = ?, name = ?, size = ?, mtime = ?, local_blob_path = ?, sync_status = ?
+                        WHERE account_id = ? AND rel_path = ?
+                        """,
+                        (new_parent_rel, new_name, src.size, src.mtime, src.local_blob_path, "local-temp", acct_id, new_norm),
+                    )
+                    conn.commit()
+                if old_dst_blob and old_dst_blob != src.local_blob_path and Path(old_dst_blob).exists():
+                    try:
+                        Path(old_dst_blob).unlink()
+                    except OSError:
+                        pass
+                return self.get_node(new_norm, account_id=acct_id) or dst
+
+            if src.local_blob_path and Path(src.local_blob_path).exists() and not dst_local_only:
+                src_blob = Path(src.local_blob_path)
+                updated_dst = self.create_or_update_local_file(
+                    new_norm,
+                    src_blob,
+                    account_id=acct_id,
+                    allow_deferred_retry=True,
+                )
+                # If source had also been uploaded remotely (e.g. QSaveFile temp name), remove remote temp item
+                if not src_local_only:
+                    try:
+                        self.graph.delete_item(
+                            drive_id=src.drive_id if src.drive_id != "default" else None,
+                            item_id=src.item_id,
+                            account=acct,
+                        )
+                    except Exception:
+                        pass
+                with self._lock, self._connect() as conn:
+                    self._pending_uploads.pop((acct_id, old_norm), None)
+                    conn.execute(
+                        "DELETE FROM vfs_nodes WHERE account_id = ? AND rel_path = ?",
+                        (acct_id, old_norm),
+                    )
+                    conn.commit()
+                if src_blob.exists() and updated_dst.local_blob_path:
+                    try:
+                        if src_blob.resolve() != Path(updated_dst.local_blob_path).resolve():
+                            src_blob.unlink()
+                    except OSError:
+                        pass
+                self._notify_status(old_norm, "deleted")
+                return updated_dst
+
+            # Online-only remote file overwriting an existing file: remove destination then rename source
+            self.delete_path(new_norm, account_id=acct_id)
+            dst = None
+
+        # CASE 2: Source is a local-only temp/staging file being renamed to a new path (dst is None)
+        if src_local_only and not src.is_folder:
+            if is_transient_editor_file(new_name):
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE vfs_nodes SET rel_path = ?, parent_path = ?, name = ? WHERE account_id = ? AND rel_path = ?",
+                        (new_norm, new_parent_rel, new_name, acct_id, old_norm),
+                    )
+                    conn.commit()
+                return self.get_node(new_norm, account_id=acct_id) or src
+
+            src_blob = Path(src.local_blob_path) if src.local_blob_path else None
+            if not src_blob or not src_blob.exists():
+                raise FileNotFoundError(f"Staging file missing for {old_norm}")
+            created_node = self.create_or_update_local_file(
+                new_norm,
+                src_blob,
+                account_id=acct_id,
+                allow_deferred_retry=True,
+            )
+            with self._lock, self._connect() as conn:
+                self._pending_uploads.pop((acct_id, old_norm), None)
+                conn.execute(
+                    "DELETE FROM vfs_nodes WHERE account_id = ? AND rel_path = ?",
+                    (acct_id, old_norm),
+                )
+                conn.commit()
+            if src_blob.exists() and created_node.local_blob_path:
+                try:
+                    if src_blob.resolve() != Path(created_node.local_blob_path).resolve():
+                        src_blob.unlink()
+                except OSError:
+                    pass
+            self._notify_status(old_norm, "deleted")
+            return created_node
+
+        # CASE 3: Standard rename or move of a real remote file or folder
+        if dst is not None:
+            self.delete_path(new_norm, account_id=acct_id)
+
+        same_parent = src.parent_path == new_parent_rel
+        same_drive = (
+            src.drive_id == new_parent.drive_id
+            or src.drive_id == "default"
+            or new_parent.drive_id == "default"
+        )
+
+        if not same_drive:
+            if src.is_folder:
+                raise OSError(errno.EXDEV, "Cross-drive folder move requires copy and delete")
+            local_blob = self.ensure_hydrated(old_norm, account_id=acct_id)
+            created_node = self.create_or_update_local_file(
+                new_norm,
+                local_blob,
+                account_id=acct_id,
+                allow_deferred_retry=True,
+            )
+            self.delete_path(old_norm, account_id=acct_id)
+            return created_node
+
+        patched = self.graph.rename_or_move_item(
+            drive_id=src.drive_id if src.drive_id != "default" else None,
+            item_id=src.item_id,
+            new_name=new_name,
+            new_parent_id=None if same_parent else new_parent.item_id,
+            account=acct,
+        )
+        new_mtime = (
+            parse_iso_timestamp(patched.get("lastModifiedDateTime"))
+            if patched.get("lastModifiedDateTime")
+            else src.mtime
+        )
+        new_etag = patched.get("eTag") or src.etag
+        new_web_url = patched.get("webUrl") or src.web_url
+
+        # Keep existing local_blob_path on disk so any already-open file descriptors stay valid!
+        old_prefix = old_norm.rstrip("/") + "/"
+        new_prefix = new_norm.rstrip("/") + "/"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE vfs_nodes
+                SET rel_path = ?, parent_path = ?, name = ?, mtime = ?, etag = ?, web_url = ?,
+                    site_id = ?, is_sharepoint_link = ?
+                WHERE account_id = ? AND rel_path = ?
+                """,
+                (
+                    new_norm,
+                    new_parent_rel,
+                    new_name,
+                    new_mtime,
+                    new_etag,
+                    new_web_url,
+                    new_parent.site_id if not same_parent else src.site_id,
+                    1 if (new_parent.is_sharepoint_link if not same_parent else src.is_sharepoint_link) else 0,
+                    acct_id,
+                    old_norm,
+                ),
+            )
+            if src.is_folder:
+                descendants = conn.execute(
+                    "SELECT rel_path, parent_path FROM vfs_nodes WHERE account_id = ? AND rel_path LIKE ?",
+                    (acct_id, old_prefix + "%"),
+                ).fetchall()
+                for row in descendants:
+                    old_d_rel = row["rel_path"]
+                    old_d_parent = row["parent_path"]
+                    new_d_rel = new_prefix + old_d_rel[len(old_prefix) :]
+                    if old_d_parent == old_norm:
+                        new_d_parent = new_norm
+                    elif old_d_parent.startswith(old_prefix):
+                        new_d_parent = new_prefix + old_d_parent[len(old_prefix) :]
+                    else:
+                        new_d_parent = old_d_parent
+                    conn.execute(
+                        "UPDATE vfs_nodes SET rel_path = ?, parent_path = ? WHERE account_id = ? AND rel_path = ?",
+                        (new_d_rel, new_d_parent, acct_id, old_d_rel),
+                    )
+            pending_blob = self._pending_uploads.pop((acct_id, old_norm), None)
+            if pending_blob is not None:
+                self._pending_uploads[(acct_id, new_norm)] = pending_blob
+            conn.commit()
+
+        # Update pinned paths in config if the renamed item was pinned
+        if src.is_folder and old_norm in self.config.data.get("pinned_folders", []):
+            self.config.unpin_folder(old_norm)
+            self.config.pin_folder(new_norm)
+        elif not src.is_folder and old_norm in self.config.data.get("pinned_files", []):
+            self.config.unpin_file(old_norm)
+            self.config.pin_file(new_norm)
+
+        updated = self.get_node(new_norm, account_id=acct_id)
+        self._notify_status(old_norm, "deleted")
+        if updated:
+            self._notify_status(new_norm, updated.sync_status)
+            return updated
+        return src
+
+    def delete_path(
+        self,
+        rel_path: str,
+        account_id: Optional[str] = None,
+        expect_dir: Optional[bool] = None,
+    ) -> None:
         norm = ConfigManager._norm_rel(rel_path)
         acct = self._resolve_account(account_id)
         acct_id = acct.account_id if acct else self._resolve_account_id(account_id)
         node = self.get_node(norm, account_id=acct_id)
         if not node:
+            if expect_dir is not None:
+                raise FileNotFoundError(f"Path not found: {norm}")
             return
-        self.graph.delete_item(
-            drive_id=node.drive_id if node.drive_id != "default" else None,
-            item_id=node.item_id,
-            account=acct,
-        )
+        if expect_dir is True:
+            if not node.is_folder:
+                raise NotADirectoryError(f"Not a directory: {norm}")
+            if self.list_children(norm, account_id=acct_id):
+                raise OSError(errno.ENOTEMPTY, f"Directory not empty: {norm}")
+        elif expect_dir is False and node.is_folder:
+            raise IsADirectoryError(f"Is a directory: {norm}")
+
+        if not self._is_local_only_node(node):
+            self.graph.delete_item(
+                drive_id=node.drive_id if node.drive_id != "default" else None,
+                item_id=node.item_id,
+                account=acct,
+            )
         if node.local_blob_path and Path(node.local_blob_path).exists():
             try:
                 Path(node.local_blob_path).unlink()
             except OSError:
                 pass
         with self._lock, self._connect() as conn:
+            self._pending_uploads.pop((acct_id, norm), None)
             conn.execute(
                 "DELETE FROM vfs_nodes WHERE account_id = ? AND (rel_path = ? OR rel_path LIKE ?)",
                 (acct_id, norm, norm.rstrip("/") + "/%"),
@@ -871,7 +1364,7 @@ class SyncEngine:
             for a in accounts:
                 if a.account_type == "business":
                     domain_part = a.email.split("@")[-1].split(".")[0].lower() if "@" in a.email else ""
-                    if "business" in local_lower or "technology" in local_lower or (domain_part and domain_part in local_lower):
+                    if "business" in local_lower or (domain_part and domain_part in local_lower):
                         return a.account_id
         return self._resolve_account_id()
 

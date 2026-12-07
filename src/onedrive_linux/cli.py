@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("discover-sharepoint-shortcuts", help="Auto-find all SharePoint shortcuts inside OneDrive")
 
     p_cdir = sub.add_parser("add-custom-sync-dir", help="Map any OneDrive/SharePoint folder to a custom local directory")
-    p_cdir.add_argument("remote_path", type=str, help="Remote path in OneDrive/SharePoint (e.g. '/Accounting SharePoint')")
+    p_cdir.add_argument("remote_path", type=str, help="Remote path in OneDrive/SharePoint (e.g. '/TeamProjects')")
     p_cdir.add_argument("local_dir", type=str, help="Target local directory path on disk")
     p_cdir.add_argument(
         "--sync-mode",

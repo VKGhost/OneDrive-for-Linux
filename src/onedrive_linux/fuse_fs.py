@@ -17,11 +17,12 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import List, Optional
 
 from .config import ConfigManager
-from .sync_engine import SyncEngine
+from .sync_engine import SyncEngine, is_transient_editor_file
 
 CB_GETATTR = ctypes.CFUNCTYPE(
     ctypes.c_int,
@@ -50,6 +51,9 @@ CB_FLUSH = ctypes.CFUNCTYPE(
 )
 CB_MKDIR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
 CB_UNLINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+CB_RMDIR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+CB_RENAME = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+CB_UTIMENS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_double)
 CB_GETXATTR = ctypes.CFUNCTYPE(
     ctypes.c_int,
     ctypes.c_char_p,
@@ -285,6 +289,9 @@ class OneDriveFuseFS:
         self._cb_flush = CB_FLUSH(self._on_flush)
         self._cb_mkdir = CB_MKDIR(self._on_mkdir)
         self._cb_unlink = CB_UNLINK(self._on_unlink)
+        self._cb_rmdir = CB_RMDIR(self._on_rmdir)
+        self._cb_rename = CB_RENAME(self._on_rename)
+        self._cb_utimens = CB_UTIMENS(self._on_utimens)
         self._cb_getxattr = CB_GETXATTR(self._on_getxattr)
 
     def _effective_account_id(self) -> Optional[str]:
@@ -316,8 +323,19 @@ class OneDriveFuseFS:
             if node is None:
                 return -errno.ENOENT
             is_dir_ptr[0] = 1 if node.is_folder else 0
-            size_ptr[0] = int(node.size)
-            mtime_ptr[0] = float(node.mtime)
+            size = int(node.size)
+            mtime = float(node.mtime)
+            # Reflect live size and mtime from hydrated/staged local file while editing or autosaving
+            if not node.is_folder and node.local_blob_path:
+                try:
+                    st = os.stat(node.local_blob_path)
+                    size = int(st.st_size)
+                    if st.st_mtime > mtime:
+                        mtime = float(st.st_mtime)
+                except OSError:
+                    pass
+            size_ptr[0] = size
+            mtime_ptr[0] = mtime
             return 0
         except Exception:
             return -errno.EIO
@@ -350,29 +368,53 @@ class OneDriveFuseFS:
                 from .sync_engine import VFSNode
 
                 norm = ConfigManager._norm_rel(rel_path)
-                parent_rel = ConfigManager._norm_rel(str(Path(norm).parent))
-                parent_node = self.engine.get_node(parent_rel, account_id=acct_id)
-                staging_dir = self.engine.config.cache_dir / "staging"
-                staging_dir.mkdir(parents=True, exist_ok=True)
-                safe_name = norm.strip("/").replace("/", "_") or "newfile"
-                local_path = staging_dir / safe_name
-                local_path.write_bytes(b"")
-                provisional = VFSNode(
-                    rel_path=norm,
-                    parent_path=parent_rel,
-                    name=Path(norm).name,
-                    is_folder=False,
-                    size=0,
-                    mtime=time.time(),
-                    drive_id=parent_node.drive_id if parent_node else "default",
-                    item_id=f"staging-{safe_name}",
-                    site_id=parent_node.site_id if parent_node else "",
-                    is_sharepoint_link=parent_node.is_sharepoint_link if parent_node else False,
-                    sync_status="syncing",
-                    local_blob_path=str(local_path),
-                    account_id=acct_id or "",
-                )
-                self.engine.upsert_node(provisional, account_id=acct_id)
+                existing = self.engine.get_node(norm, account_id=acct_id)
+                if existing and existing.is_folder:
+                    return -errno.EISDIR
+                if existing and not existing.is_folder:
+                    if existing.local_blob_path and Path(existing.local_blob_path).parent.exists():
+                        local_path = Path(existing.local_blob_path)
+                    else:
+                        local_path = self.engine._blob_path_for(existing.drive_id, existing.item_id, existing.name)
+                        local_path.parent.mkdir(parents=True, exist_ok=True)
+                    local_path.write_bytes(b"")
+                    self.engine.set_sync_status(
+                        norm,
+                        "local-temp" if self.engine._is_local_only_node(existing) else "syncing",
+                        local_blob_path=str(local_path),
+                        account_id=acct_id,
+                    )
+                else:
+                    parent_rel = ConfigManager._norm_rel(str(Path(norm).parent))
+                    parent_node = self.engine.get_node(parent_rel, account_id=acct_id)
+                    if parent_node is None:
+                        return -errno.ENOENT
+                    if not parent_node.is_folder:
+                        return -errno.ENOTDIR
+                    leaf_name = Path(norm).name
+                    staging_dir = self.engine.config.cache_dir / "staging"
+                    staging_dir.mkdir(parents=True, exist_ok=True)
+                    safe_leaf = "".join(c if c.isalnum() or c in "._-" else "_" for c in leaf_name) or "newfile"
+                    unique_id = uuid.uuid4().hex[:12]
+                    local_path = staging_dir / f"{unique_id}_{safe_leaf}"
+                    local_path.write_bytes(b"")
+                    is_temp = is_transient_editor_file(leaf_name)
+                    provisional = VFSNode(
+                        rel_path=norm,
+                        parent_path=parent_rel,
+                        name=leaf_name,
+                        is_folder=False,
+                        size=0,
+                        mtime=time.time(),
+                        drive_id=parent_node.drive_id,
+                        item_id=f"local-temp-{unique_id}" if is_temp else f"staging-{unique_id}",
+                        site_id=parent_node.site_id,
+                        is_sharepoint_link=parent_node.is_sharepoint_link,
+                        sync_status="local-temp" if is_temp else "syncing",
+                        local_blob_path=str(local_path),
+                        account_id=acct_id or "",
+                    )
+                    self.engine.upsert_node(provisional, account_id=acct_id)
             else:
                 local_path = self.engine.ensure_hydrated(rel_path, account_id=acct_id)
 
@@ -386,6 +428,10 @@ class OneDriveFuseFS:
             return -errno.ENOENT
         except IsADirectoryError:
             return -errno.EISDIR
+        except NotADirectoryError:
+            return -errno.ENOTDIR
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
         except Exception:
             return -errno.EIO
 
@@ -393,8 +439,17 @@ class OneDriveFuseFS:
         try:
             rel_path = self._to_engine_rel(raw_path)
             local_path = Path(raw_local_path.decode("utf-8", errors="replace"))
-            self.engine.create_or_update_local_file(rel_path, local_path, account_id=self._effective_account_id())
+            self.engine.create_or_update_local_file(
+                rel_path,
+                local_path,
+                account_id=self._effective_account_id(),
+                allow_deferred_retry=True,
+            )
             return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
         except Exception:
             return -errno.EIO
 
@@ -403,16 +458,78 @@ class OneDriveFuseFS:
             rel_path = self._to_engine_rel(raw_path)
             self.engine.create_remote_folder(rel_path, account_id=self._effective_account_id())
             return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except FileExistsError:
+            return -errno.EEXIST
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
         except Exception:
             return -errno.EIO
 
     def _on_unlink(self, raw_path: bytes) -> int:
         try:
             rel_path = self._to_engine_rel(raw_path)
-            self.engine.delete_path(rel_path, account_id=self._effective_account_id())
+            self.engine.delete_path(rel_path, account_id=self._effective_account_id(), expect_dir=False)
             return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except IsADirectoryError:
+            return -errno.EISDIR
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
         except Exception:
             return -errno.EIO
+
+    def _on_rmdir(self, raw_path: bytes) -> int:
+        try:
+            rel_path = self._to_engine_rel(raw_path)
+            self.engine.delete_path(rel_path, account_id=self._effective_account_id(), expect_dir=True)
+            return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except NotADirectoryError:
+            return -errno.ENOTDIR
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
+        except Exception:
+            return -errno.EIO
+
+    def _on_rename(self, raw_old: bytes, raw_new: bytes, flags: int) -> int:
+        try:
+            old_rel = self._to_engine_rel(raw_old)
+            new_rel = self._to_engine_rel(raw_new)
+            self.engine.rename_path(
+                old_rel,
+                new_rel,
+                flags=int(flags),
+                account_id=self._effective_account_id(),
+            )
+            return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except FileExistsError:
+            return -errno.EEXIST
+        except NotADirectoryError:
+            return -errno.ENOTDIR
+        except IsADirectoryError:
+            return -errno.EISDIR
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
+        except Exception:
+            return -errno.EIO
+
+    def _on_utimens(self, raw_path: bytes, mtime: float) -> int:
+        try:
+            rel_path = self._to_engine_rel(raw_path)
+            self.engine.update_node_times(rel_path, float(mtime), account_id=self._effective_account_id())
+            return 0
+        except FileNotFoundError:
+            return -errno.ENOENT
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
+        except Exception:
+            return 0
 
     def _on_getxattr(self, raw_path: bytes, raw_name: bytes, val_out, buf_size: int) -> int:
         try:
@@ -458,7 +575,11 @@ class OneDriveFuseFS:
             CB_FLUSH,
             CB_MKDIR,
             CB_UNLINK,
+            CB_RMDIR,
+            CB_RENAME,
+            CB_UTIMENS,
             CB_GETXATTR,
+            ctypes.c_char_p,
         ]
         lib.onedrive_fuse_run.restype = ctypes.c_int
         self._mounted = True
@@ -475,7 +596,11 @@ class OneDriveFuseFS:
                     self._cb_flush,
                     self._cb_mkdir,
                     self._cb_unlink,
+                    self._cb_rmdir,
+                    self._cb_rename,
+                    self._cb_utimens,
                     self._cb_getxattr,
+                    str(self.engine.config.cache_dir).encode("utf-8"),
                 )
             )
         finally:
